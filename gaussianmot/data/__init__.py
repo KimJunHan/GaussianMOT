@@ -990,7 +990,8 @@ class LoadSegmentationLabels:
             # BEV augmentation의 z축 회전을 yaw에도 적용 (position/velocity와 동일한 inverse R).
             bev_aug_np = bev_augm.cpu().numpy() if isinstance(bev_augm, torch.Tensor) else bev_augm
             bev_yaw_delta = float(np.arctan2(bev_aug_np[1, 0], bev_aug_np[0, 0]))  # augmentation 회전각
-            yaw = yaw - bev_yaw_delta          # yaw에서 augmentation 회전만큼 보정
+            # 속도는 R^T(−δ)로 회전되고 BEV yaw는 raw yaw의 부호 반전이므로 +δ (−δ면 라벨이 2δ 어긋남).
+            yaw = yaw + bev_yaw_delta
 
             # Velocity (BEV-aug 회전 적용).
             if self.load_velocity and len(box_data) > 10:

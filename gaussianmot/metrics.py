@@ -81,6 +81,13 @@ def bev_yaw_to_lidar_yaw(bev_yaw: float) -> float:
     return -bev_yaw - np.pi / 2   # BEV yaw 부호 반전 후 -π/2 오프셋 제거(=동일 식 재적용)
 
 
+# attribute 선택 규칙. "paper": 제출 논문 수치 재현용(차량 v==0만 parked, 그 외 저속은 stopped; 보행자 0.1m/s).
+#   "standard": CenterPoint/mmdet3d 표준(0.2m/s 이하 parked; 보행자 0.2m/s).
+#   회귀 속도는 정확히 0이 되지 않아 "paper" 규칙은 parked를 거의 내지 못한다(차량 attr_err 0.62).
+#   보고 모델 재채점: mAAE 0.465→0.243, NDS 42.50→44.71 (mAP·추적 불변). evaluate.py attr_rule로 지정.
+ATTR_RULE = "paper"
+
+
 def lidar_box_to_nusc_global(
     box_lidar: np.ndarray,   # [9] (x,y,z,w,l,h,yaw_bev,vx,vy)
     pose: np.ndarray,        # [4,4] lidar→global (flat)
@@ -144,22 +151,20 @@ def lidar_box_to_nusc_global(
     v_global = pose_R @ v_lidar                       # 회전행렬만 곱해 global frame 속도로 변환 [3]
 
     # 5. Class name + attribute (속도 기반 동적 선택, nuScenes 3-state)
-    # vehicle: moving (>0.2) / stopped (0 < v ≤ 0.2) / parked (v=0)
-    # nuScenes annotation은 신호 대기 등 일시 정지를 'stopped'로 분류하므로
-    # 정확히 0이 아니면 stopped로 보내는 것이 mini_val 분포와 더 잘 맞음.
+    # vehicle: moving (>0.2) / parked (≤0.2) [standard], stopped (0<v≤0.2) 추가 [paper]
     class_name = CLASS_ID_TO_NAME.get(int(class_id), "car")   # id→이름(미지정 id는 car로 fallback)
     speed = float(np.linalg.norm(v_global[:2]))   # global 평면 속도 크기(m/s) — attribute 분기 기준
     if class_name in ("car", "truck", "bus", "trailer", "construction_vehicle"):
-        # 차량류 3-state: 빠르면 moving / 느리지만 움직이면 stopped / 완전 정지면 parked
         if speed > 0.2:
             attr = "vehicle.moving"
-        elif speed > 0.0:
-            attr = "vehicle.stopped"   # 신호 대기 등 일시 정지(0은 아님)
+        elif ATTR_RULE == "paper" and speed > 0.0:
+            attr = "vehicle.stopped"
         else:
-            attr = "vehicle.parked"    # 속도 정확히 0 → 주차로 간주
+            attr = "vehicle.parked"
     elif class_name == "pedestrian":
-        # 보행자는 moving/standing 2-state(임계 0.1m/s)
-        attr = "pedestrian.moving" if speed > 0.1 else "pedestrian.standing"
+        # 보행자는 moving/standing 2-state
+        ped_thr = 0.1 if ATTR_RULE == "paper" else 0.2
+        attr = "pedestrian.moving" if speed > ped_thr else "pedestrian.standing"
     elif class_name in ("motorcycle", "bicycle"):
         # Cycle은 with/without rider 선택. 속도가 있으면 rider 있다고 간주.
         attr = "cycle.with_rider" if speed > 0.2 else "cycle.without_rider"

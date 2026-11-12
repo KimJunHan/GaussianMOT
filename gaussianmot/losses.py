@@ -415,9 +415,10 @@ class TrackOffsetLoss(nn.Module):
             A = torch.as_tensor(A, dtype=torch.float32, device=device)
             pA = torch.as_tensor(pA, dtype=torch.float32, device=device)
             if cur.numel() == 0 or prev.numel() == 0: continue
-            # 올바른 변환: prev-aug 좌표 → 현재-aug 좌표 = A_cur @ ego_motion @ inv(A_prev).
-            #   (검증: 정지객체 offset≈0.06m, 움직임 |offset|≈|v|×0.5s(=키프레임 dt), 방향 -v와 2°)
-            try: M = A @ ego @ torch.inverse(pA)
+            # prev-aug 좌표 → 현재-aug 좌표 = inv(A_cur) @ ego_motion @ A_prev.
+            #   (GT 박스는 A의 역변환으로 증강되므로 inv(A)가 앞. 검증: 정지객체 median 0.003m,
+            #    이전 식 A@ego@inv(pA)는 median 62m)
+            try: M = torch.inverse(A) @ ego @ pA
             except Exception: continue
             pctr = {int(prev[j, 10].item()): prev[j, :3] for j in range(prev.shape[0])}  # prev instance→중심(aug)
             for i in range(cur.shape[0]):
@@ -888,6 +889,7 @@ class DopplerConsistencyLoss(nn.Module):
         #   타깃으로 쓰면 '움직이는 것의 속도'만 감독하게 되어 이 오염이 제거된다.
         moving_only: bool = False,         # true면 |v| >= min_speed 반환점만 타깃에 사용
         min_speed: float = 0.8,            # 이동 판정 임계 [m/s] (정지 클러터의 보정속도 노이즈 상한)
+        los_project: bool = False,         # true면 논문 Eq.(loss_rad)대로 예측 속도를 시선방향 n n^T 로 투영 후 비교
         key: str = "vehicle",
     ):
         super().__init__()
@@ -900,6 +902,7 @@ class DopplerConsistencyLoss(nn.Module):
         self.use_filter = use_filter
         self.moving_only = bool(moving_only)
         self.min_speed = float(min_speed)
+        self.los_project = bool(los_project)
         self.key = key
 
     @torch.no_grad()   # 타겟은 레이더 측정 상수이므로 gradient 없음
@@ -909,6 +912,7 @@ class DopplerConsistencyLoss(nn.Module):
         B = len(radar_points)              # 배치 크기 실제: B=1
         tgt = torch.zeros(B, 2, H, W, device=device)   # 레이더 속도 타겟장 [B,2,H,W] (vx, vy) 실제: [1, 2, 200, 200]
         mask = torch.zeros(B, 1, H, W, device=device)  # 레이더 반환점이 있는 셀만 1로 표시 실제: [1, 1, 200, 200]
+        los = torch.zeros(B, 2, H, W, device=device)   # 셀별 단위 시선방향 n (반환점 평균 위치 기준, ego 원점)
         for b, pts in enumerate(radar_points):  # 배치 샘플별 레이더 포인트들
             if pts is None or pts.numel() == 0:
                 continue
@@ -941,7 +945,12 @@ class DopplerConsistencyLoss(nn.Module):
             tgt[b, 0] = mx.view(H, W)                   # 평탄 → [H,W]로 복원해 타겟 채널0(vx)에
             tgt[b, 1] = my.view(H, W)                   # 채널1(vy)에
             mask[b, 0] = occ.float().view(H, W)         # 점유 셀 마스크 [H,W]
-        return tgt, mask                                # (레이더 속도 타겟장, 점유 마스크)
+            px = torch.zeros(H * W, device=device).index_add_(0, flat, x[keep])  # 셀별 x 합
+            py = torch.zeros(H * W, device=device).index_add_(0, flat, y[keep])  # 셀별 y 합
+            nrm = torch.sqrt(px * px + py * py).clamp(min=1e-6)
+            los[b, 0] = (px / nrm).view(H, W)           # 평균 위치 방향 = 합 방향
+            los[b, 1] = (py / nrm).view(H, W)
+        return tgt, mask, los                           # (레이더 속도 타겟장, 점유 마스크, 시선방향)
 
     def forward(self, prediction: dict, batch: dict) -> torch.Tensor:
         # [수정 ③] 검출 box 속도 head(dense_vel)를 직접 supervise (기존 velocity_bev는 박스 속도에
@@ -955,7 +964,10 @@ class DopplerConsistencyLoss(nn.Module):
         radar_points = batch.get("radar_points")  # 레이더 포인트 (없으면 0 loss) 실제: 길이 B=1 list, 각 [N_pts, C≈50]
         if radar_points is None:
             return pred_vel.sum() * 0.0
-        target, mask = self._build_target(radar_points, pred_vel.device)  # 레이더로부터 속도 타겟장 구성
+        target, mask, los = self._build_target(radar_points, pred_vel.device)  # 레이더로부터 속도 타겟장 구성
+        if self.los_project:
+            # Doppler는 시선방향 성분만 측정 → 예측도 (n·v̂) n 으로 투영해 같은 성분끼리 비교.
+            pred_vel = (pred_vel * los).sum(1, keepdim=True) * los
         denom = mask.sum().clamp(min=1.0)   # 점유 셀 수로 정규화(0나눗셈 방지)
         # 점유 셀에서만 예측 속도 vs 레이더 속도 L1, /2.0은 (vx,vy) 두 채널 평균
         l1 = ((pred_vel - target).abs() * mask).sum() / denom / 2.0

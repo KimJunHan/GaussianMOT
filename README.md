@@ -61,20 +61,62 @@ and about 70 identity switches. `tools/evaluate.py` therefore fixes the
 inference seed (`eval_seed`, default `0`), and all numbers above are measured
 with that default. Changing the seed will move the last digit.
 
+### Post-submission update
+
+After submission we found and fixed two training-label bugs. Neither affects
+inference, so the paper checkpoint evaluates exactly as before.
+
+- **Yaw under BEV rotation augmentation** (`gaussianmot/data/__init__.py`): the
+  yaw label was rotated in the opposite direction to the box position and
+  velocity, so training yaw was off by twice the augmentation angle (up to
+  ±40°).
+- **Temporal offset target** (`gaussianmot/losses.py`, `TrackOffsetLoss`): the
+  previous-to-current transform was `A·E·A_prev⁻¹` instead of `A⁻¹·E·A_prev`.
+  The median target error for static objects was 62 m with the old transform
+  and 0.003 m with the fixed one.
+
+Starting from the paper checkpoint, we trained 24 more epochs with these fixes,
+on three GPUs with an effective batch of 63 (`gaussianmot_retrained_epoch23.ckpt`
+below). We also tuned post-processing on the validation split; those settings
+are listed in the *Tuned* row of the table. All rows use inference seed 0 and
+`attr_rule=standard` (see [Evaluation](#evaluation)).
+
+| Checkpoint | Post-proc. | mAP | NDS | mAOE | mAVE | AMOTA | AMOTP | Recall | ID-S |
+|---|---|---|---|---|---|---|---|---|---|
+| paper | paper | 35.0 | 44.7 | 0.681 | 0.511 | 0.348 | 1.31 | 0.411 | 897 |
+| paper | tuned | 38.0 | 46.3 | 0.677 | 0.507 | 0.389 | 1.23 | 0.462 | 1084 |
+| retrained | paper | 34.5 | 46.5 | 0.617 | 0.428 | 0.356 | 1.32 | 0.437 | 927 |
+| retrained | tuned | 37.1 | 48.0 | 0.607 | 0.424 | 0.397 | 1.25 | 0.454 | 980 |
+
+*Tuned* means `decoder.nms_circle_radii=[1.8,3.0,4.5,3.0,3.0,0.75,0.8,0.8,0.3,1.0]`
+(pedestrian 0.3→0.75 m, trailer 5→3 m),
+`+decoder.nms_rescale_factors=[1.0,0.7,0.4,0.55,0.7,1.5,1.0,1.0,3.5,1.1]` (the
+head's defaults follow the BEVDet class order, not ours), and
+`+tracker.init_score_thr=0.2`. These values were selected on the validation
+split, so they are optimistic. Weight EMA (`ema.enabled=true`, `use_ema=true`)
+was also tried and was worse than the plain weights (mAP 34.8, AMOTA 0.363 with
+tuned post-processing).
+
 ---
 
-## Pretrained checkpoint
+## Pretrained checkpoints
 
-The reported checkpoint is on Hugging Face:
+Checkpoints and the environment description are on Hugging Face:
 [kimjunhan/GaussianMOT](https://huggingface.co/kimjunhan/GaussianMOT)
 
 ```bash
 hf download kimjunhan/GaussianMOT gaussianmot_epoch23.ckpt --local-dir ckpt
 ```
 
-`gaussianmot_epoch23.ckpt` (368 MB) holds the model weights at the end of the
-24th (last) training epoch, without optimizer state. Pass its path to
-`checkpoint_path` below.
+| File | Content |
+|---|---|
+| `gaussianmot_epoch23.ckpt` | paper model, end of the 24th epoch |
+| `gaussianmot_retrained_epoch23.ckpt` | paper model + 24 epochs with the label fixes above |
+| `fusion_warmstart.ckpt` | camera–radar fusion checkpoint used as `warm_start_path` |
+| `env/` | conda and pip package lists, versions of the build environment |
+
+All checkpoints hold model weights only, without optimizer state. Pass a
+checkpoint's path to `checkpoint_path` below.
 
 ---
 
@@ -84,6 +126,11 @@ Python 3.12, PyTorch 2.8 + CUDA 12.9. The differentiable rasterizer under
 `gaussianmot/ops/diff-gaussian-rasterization` is an editable install and is
 compiled on first use; if you change the CUDA or PyTorch version you must
 rebuild it.
+
+The released checkpoints were trained and evaluated with an older stack
+(PyTorch 2.4.1 + CUDA 11.8, RTX 3090). Its exact package lists are under
+`env/` on Hugging Face (`conda_environment.yml`, `requirements_freeze.txt`,
+`versions.txt`).
 
 The provided `Dockerfile` and `entrypoint.sh` build this environment and
 compile the rasterizer on first launch:
@@ -132,6 +179,10 @@ CUDA_VISIBLE_DEVICES=0,1 python tools/train.py \
     warm_start_path=<path-to-fusion-checkpoint>
 ```
 
+The training code includes the label fixes in
+[Post-submission update](#post-submission-update); the paper model was trained
+before them.
+
 `configs/train.yaml` holds the recipe of the reported model: 24 epochs, AdamW
 at a constant learning rate of 2e-4 (one warm-up epoch), batch size 1 on each
 of two GPUs with 31-step gradient accumulation (effective batch 62), FP32.
@@ -165,6 +216,8 @@ options:
 | Option | Effect |
 |---|---|
 | `eval_seed=<int>` | inference seed; default `0` |
+| `attr_rule=standard` | label vehicles at or below 0.2 m/s as parked (CenterPoint rule); default `paper` reproduces the paper's mAAE 0.465 / NDS 42.5, `standard` gives mAAE 0.243 / NDS 44.7 on the same predictions |
+| `use_ema=true` | evaluate the EMA weights (`model_ema.*`) of a checkpoint trained with `ema.enabled=true` |
 | `+fast_infer=true` | parallel GroupNorm(1,C), skip the unused dense track head, compile the camera neck (same outputs) |
 | `+camera_amp=bf16` | autocast on the camera branch only (radar and rasterizer stay FP32) |
 | `ablation.affinity.enabled=True` | sweep the association weights (`w_e`, `w_p`, `w_v`) |
@@ -173,7 +226,8 @@ options:
 
 Association uses position and velocity only, `(w_p, w_v, w_e) = (0.5, 0.5, 0)`,
 with matching threshold 0.5, track creation score 0.4, and maintenance score
-0.1. These are fixed in `tools/evaluate.py` (`tracker_cfg`).
+0.1. These are set in `tools/evaluate.py` (`tracker_cfg`); the track creation
+score can be overridden with `+tracker.init_score_thr=<float>`.
 
 The distance-range and weather ablations partition the predictions but not the
 annotations, so their precision values are not comparable across partitions.

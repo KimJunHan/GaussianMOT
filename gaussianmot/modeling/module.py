@@ -35,6 +35,18 @@ class GaussianMOTModule(L.LightningModule):
             for p in self.teacher.parameters():
                 p.requires_grad_(False)                  # teacher는 학습 안 함(EMA로만 갱신)
 
+        # 가중치 EMA (평가용 평균 모델). config: ema.enabled=true 일 때만 활성화.
+        #   optimizer step마다 ema = d*ema + (1-d)*model. ckpt에 model_ema.* 로 저장되고
+        #   evaluate.py use_ema=true 가 이를 model.* 로 불러 평가한다.
+        ema_cfg = cfg.get("ema", None) if cfg is not None else None
+        self._use_ema = bool(ema_cfg.get("enabled", False)) if ema_cfg else False
+        self._ema_decay = float(ema_cfg.get("decay", 0.999)) if ema_cfg else 0.999
+        if self._use_ema:
+            self.model_ema = copy.deepcopy(model)
+            self.model_ema.eval()
+            for p in self.model_ema.parameters():
+                p.requires_grad_(False)
+
 
     def forward(self, batch: Dict[str, Any]):
         # Lightning forward: 모델 본체로 위임.
@@ -57,6 +69,32 @@ class GaussianMOTModule(L.LightningModule):
     def on_train_batch_end(self, outputs, batch, batch_idx):
         # 매 학습 step 종료 후 teacher EMA 갱신.
         self._update_ema_teacher()
+
+    @torch.no_grad()
+    def _sync_model_ema(self):
+        """model → model_ema 그대로 복사 (warm-start 가중치 로드 후 시작점 맞춤)."""
+        for p_e, p in zip(self.model_ema.parameters(), self.model.parameters()):
+            p_e.data.copy_(p.data)
+        for b_e, b in zip(self.model_ema.buffers(), self.model.buffers()):
+            b_e.data.copy_(b.data)
+
+    def on_fit_start(self):
+        # __init__의 deepcopy는 warm-start 로드 전 가중치라, 처음 시작할 때만 다시 맞춘다.
+        #   (ckpt_path 완전 재개면 global_step>0 이고 ckpt의 model_ema를 그대로 쓴다.)
+        if self._use_ema and self.global_step == 0:
+            self._sync_model_ema()
+
+    @torch.no_grad()
+    def on_before_zero_grad(self, optimizer):
+        # gradient 누적 중에는 호출되지 않고 실제 optimizer step 직후에만 호출된다.
+        if not self._use_ema:
+            return
+        d = self._ema_decay
+        for p_e, p in zip(self.model_ema.parameters(), self.model.parameters()):
+            p_e.data.mul_(d).add_(p.data, alpha=1 - d)
+        # BN running stats 등 buffer는 EMA 없이 그대로 복사
+        for b_e, b in zip(self.model_ema.buffers(), self.model.buffers()):
+            b_e.data.copy_(b.data)
 
 
     def common_step(

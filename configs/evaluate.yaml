@@ -18,6 +18,10 @@ device: "cuda:0"
 seed: 42
 # densification clone jitter 때문에 추론이 확률적 → 보고 수치는 모두 추론 seed 0으로 측정.
 eval_seed: 0
+# true면 ckpt의 가중치 EMA(model_ema.*)로 평가
+use_ema: false
+# attribute 규칙: paper(제출 논문 수치 재현) / standard(0.2m/s 이하 parked, mAAE·NDS 개선)
+attr_rule: paper
 
 trainer:
   batch_size: 2  # 24GB GPU 여유 (학습 bs=2가 73% 마진), eval은 backward 없어 더 안전

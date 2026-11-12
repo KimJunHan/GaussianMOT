@@ -13,6 +13,12 @@ seed: 42
 #   python tools/train.py warm_start_path=<fusion ckpt>
 warm_start_path: null
 
+# 가중치 EMA(평가용 평균 모델). optimizer step마다 갱신, ckpt에 model_ema.* 로 저장.
+#   평가: tools/evaluate.py use_ema=true. decay 0.999 ≈ 최근 1000 step(약 2 epoch) 평균.
+ema:
+  enabled: false
+  decay: 0.999
+
 trainer:
   accelerator: "cuda"
   devices: 2          # 보고 모델(noembed24): GPU 2장. CUDA_VISIBLE_DEVICES=0,1 로 실행.

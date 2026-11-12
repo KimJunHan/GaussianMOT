@@ -2097,11 +2097,19 @@ def load_from_checkpoint(
     module: L.LightningModule,
     checkpoint_path: str,
     device: str,
+    use_ema: bool = False,
 ) -> L.LightningModule:
     ckpt = torch.load(checkpoint_path, map_location=device)
     state = ckpt["state_dict"]
-    # 평가 모듈은 EMA teacher 없음 → ckpt의 teacher.* 키 제거
-    state = {k: v for k, v in state.items() if not k.startswith("teacher.")}
+    # use_ema=True: 가중치 EMA(model_ema.*)를 model.* 자리에 불러 평가한다.
+    if use_ema:
+        ema = {"model." + k[len("model_ema."):]: v for k, v in state.items() if k.startswith("model_ema.")}
+        if not ema:
+            raise ValueError(f"use_ema=true but no model_ema.* keys in {checkpoint_path}")
+        state = {**{k: v for k, v in state.items() if not k.startswith("model.")}, **ema}
+        print(f"[load_from_checkpoint] using EMA weights ({len(ema)} tensors)")
+    # 평가 모듈은 EMA teacher·가중치 EMA 사본 없음 → ckpt의 teacher.*/model_ema.* 키 제거
+    state = {k: v for k, v in state.items() if not k.startswith(("teacher.", "model_ema."))}
     # strict=False: warm-start류 ckpt(새 모듈 키가 없는 baseline 등)도 평가 가능.
     # 누락/잉여 키를 카운트해 의도치 않은 큰 불일치를 드러낸다.
     incompat = module.load_state_dict(state, strict=False)   # 키 불일치 허용(warm-start류)
@@ -2292,8 +2300,18 @@ def main(cfg: DictConfig) -> None:
 
     log.info(f"Loading module with weights from <{cfg.checkpoint_path}>...")
     module = hydra.utils.instantiate(cfg.module, cfg=cfg)
-    module = load_from_checkpoint(module, cfg.checkpoint_path, cfg.device)   # strict=False 로드
+    module = load_from_checkpoint(module, cfg.checkpoint_path, cfg.device, use_ema=bool(cfg.get("use_ema", False)))   # strict=False 로드
     module.eval()
+
+    # Scale-NMS 배율 교체 (head 버퍼라 체크포인트 값이 config를 덮어쓰므로 로드 후 적용). 미설정 시 체크포인트 값.
+    import gaussianmot.metrics as _metrics
+    _metrics.ATTR_RULE = str(cfg.get("attr_rule", "paper"))
+    assert _metrics.ATTR_RULE in ("paper", "standard"), _metrics.ATTR_RULE
+
+    _nms_rs = cfg.decoder.get("nms_rescale_factors", None)
+    if _nms_rs is not None:
+        _buf = module.model.head.nms_rescale_factors
+        _buf.copy_(torch.as_tensor(list(_nms_rs), dtype=_buf.dtype, device=_buf.device))
 
     # 추론 결정성: densification의 clone jitter가 torch.randn을 쓰므로 forward가
     # 확률적이다. 시드를 고정하지 않으면 동일 ckpt·동일 설정에서도 실행마다
@@ -2382,7 +2400,7 @@ def main(cfg: DictConfig) -> None:
     # tracker_cfg를 dict로 만들어 그대로 인스턴스화 + track_match ablation이 재사용(match_score_thr 가변).
     tracker_cfg = dict(
         match_score_thr=0.5,            # 매칭 허용 affinity 임계값 (w_app=0 스윕 최적: 0.5 → AMOTA 0.264)
-        init_score_thr=0.4,             # 새 track 생성 score 임계값
+        init_score_thr=cfg.tracker.get("init_score_thr", 0.4),  # 새 track 생성 score 임계값
         obj_score_thr=0.1,              # 추적 대상 최소 score
         max_miss=5,                     # 연속 미검출 허용 프레임(이후 track 제거)
         # [2026-07-17 ablation] hw3.0 ckpt에서 appearance 임베딩=노이즈 판명
