@@ -13,10 +13,10 @@ CONDA_BIN="/opt/conda/bin/conda"
 ENV_PYTHON="/opt/conda/envs/$CONDA_ENV/bin/python"
 ENV_PIP="/opt/conda/envs/$CONDA_ENV/bin/pip"
 
-# ─── Conda 환경 생성 (Named Volume이라 최초 1회만 실행) ──────────────────────────
+# ─── Create the conda environment (first run only, stored in a named volume) ──────────────────────────
 echo "🔄 Checking conda environment..."
 
-# 유저별 ToS 동의 및 채널 설정
+# Per-user ToS acceptance and channel setup
 $CONDA_BIN tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main 2>/dev/null || true
 $CONDA_BIN tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r 2>/dev/null || true
 $CONDA_BIN config --add channels conda-forge 2>/dev/null || true
@@ -64,7 +64,7 @@ if ! $CONDA_BIN env list | grep -q "^$CONDA_ENV\s"; then
         wheel \
         ipykernel
 
-    echo "📦 [5/7] Installing flash-attn (CUDA 빌드, 시간 소요)..."
+    echo "📦 [5/7] Installing flash-attn (CUDA build, takes a while)..."
     $ENV_PIP install flash-attn --no-build-isolation
 
     echo "📦 [6/7] Building diff-gaussian-rasterization..."
@@ -80,11 +80,11 @@ else
     echo "✅ Conda env '$CONDA_ENV' found (named volume)"
 fi
 
-# ─── Conda 활성화 ────────────────────────────────────────────────────────────────
+# ─── Activate conda ────────────────────────────────────────────────────────────────
 source /opt/conda/etc/profile.d/conda.sh
 conda activate $CONDA_ENV
 
-# ─── nuScenes 데이터셋 확인 ──────────────────────────────────────────────────────
+# ─── Check the nuScenes dataset ──────────────────────────────────────────────────────
 PATH_TO_NUSCENES="/data/nuscenes/nuscenes"
 echo "🔍 Checking datasets availability..."
 if [ ! -d "$PATH_TO_NUSCENES/samples" ] || [ ! -d "$PATH_TO_NUSCENES/sweeps" ]; then
@@ -93,7 +93,7 @@ else
     echo -e "✅ \033[92m\033[1mnuScenes found at $PATH_TO_NUSCENES\033[0m"
 fi
 
-# ─── GPU / CUDA 확인 ─────────────────────────────────────────────────────────────
+# ─── Check GPU / CUDA ─────────────────────────────────────────────────────────────
 echo -e "\n🔍 Checking GPU and CUDA availability..."
 if ! $ENV_PYTHON -c "import torch" 2>/dev/null; then
     echo -e "❌ \033[91m\033[1mFailed to import torch\033[0m"

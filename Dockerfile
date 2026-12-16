@@ -33,7 +33,7 @@ RUN wget -q https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.s
 ENV PATH="/opt/conda/bin:$PATH"
 ENV CONDA_ENVS_PATH="/opt/conda/envs"
 
-# ToS 동의 + conda-forge 채널 설정
+# Accept the ToS and configure the conda-forge channel
 RUN /opt/conda/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/main \
     && /opt/conda/bin/conda tos accept --override-channels --channel https://repo.anaconda.com/pkgs/r \
     && /opt/conda/bin/conda config --add channels conda-forge \

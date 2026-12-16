@@ -4,7 +4,7 @@ CONTAINER_NAME := $(IMAGE_NAME)_container
 WANDB_API_KEY := $(shell echo $$WANDB_API_KEY)
 PATH_TO_NUSCENES := /home/junhan/nas2/nuscenes_original_junhan
 
-# Named volume: conda 환경 영속성 보장
+# Named volume: keeps the conda environment persistent
 CONDA_VOLUME := gaussiancar_conda
 
 GPUS ?= "device=2,3,4"
